@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Projeção YouTube — Hinário Adventista Taquari</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100vw;height:100vh;background:#000;overflow:hidden;user-select:none}
+  #playerWrap{position:fixed;inset:0;width:100vw;height:100vh;background:#000;overflow:hidden}
+  #ytPlayer,iframe{position:fixed;inset:0;width:100vw!important;height:100vh!important;border:0!important;display:block}
+  #progressControls{display:none;position:fixed;left:0;right:0;bottom:0;z-index:20;padding:24px 3vw 16px;background:linear-gradient(transparent,rgba(0,0,0,.62));opacity:0;pointer-events:none;transition:opacity .22s ease}
+  .single-screen-controls{display:block!important}
+  #progressControls.visible,#topControls.visible{opacity:1;pointer-events:auto}
+  #progressRow{display:flex;align-items:center;gap:12px;color:rgba(255,255,255,.92);font:13px Arial,sans-serif;text-shadow:0 1px 3px #000}
+  #progressRange{flex:1;min-width:0;accent-color:#28b978;cursor:pointer;height:22px}
+  #topControls{display:none;position:fixed;top:18px;right:20px;z-index:30;opacity:0;pointer-events:none;transition:opacity .22s ease}
+  #topControls button,#pauseButton{border:1px solid rgba(255,255,255,.24);background:rgba(18,24,28,.48);backdrop-filter:blur(10px);color:#fff;border-radius:11px;padding:10px 15px;font-size:17px;cursor:pointer}
+  #pauseButton{font-size:14px;padding:8px 13px}
+</style>
+</head>
+<body>
+  <div id="playerWrap"><div id="ytPlayer"></div><div id="ytErrorNotice" style="display:none;position:fixed;inset:0;align-items:center;justify-content:center;padding:32px;background:#000;color:#fff;font:16px Arial,sans-serif;text-align:center;z-index:10"></div><div id="topControls" class="single-screen-controls"><button id="closeProjector" type="button" aria-label="Fechar projeção">✕</button></div><div id="progressControls" class="single-screen-controls"><div id="progressRow"><button id="pauseButton" type="button">Ⅱ Pausar</button><span id="progressCurrent">0:00</span><input id="progressRange" type="range" min="0" max="1000" value="0" step="1" aria-label="Avanço do vídeo"><span id="progressDuration">0:00</span></div></div></div>
+  <script>
+    const VIDEO_ID = new URLSearchParams(location.search).get('v') || '';
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(VIDEO_ID)) throw new Error('ID inválido');
+    const PLAYER_ORIGIN = location.origin;
+    const MINI_PLAYER = false;
+    const START_SECONDS = Math.max(0, Number(new URLSearchParams(location.search).get('t')) || 0);
+    let player = null;
+    let syncTimer = null;
+    let progressDragging = false;
+    let hideControlsTimer = null;
+    function revealControls(){ if(!true) return; document.getElementById('progressControls')?.classList.add('visible'); document.getElementById('topControls')?.classList.add('visible'); clearTimeout(hideControlsTimer); hideControlsTimer=setTimeout(()=>{document.getElementById('progressControls')?.classList.remove('visible');document.getElementById('topControls')?.classList.remove('visible');},2000); }
+    window.revealProjectorControls = revealControls;
+    if(true) { document.addEventListener('mousemove',revealControls); document.addEventListener('touchstart',revealControls,{passive:true}); document.getElementById('pauseButton')?.addEventListener('click',()=>{ if(!player)return; if(player.getPlayerState()===1){player.pauseVideo();document.getElementById('pauseButton').textContent='▶ Reproduzir';}else{player.playVideo();document.getElementById('pauseButton').textContent='Ⅱ Pausar';} revealControls(); }); document.getElementById('closeProjector')?.addEventListener('click',()=>window.ytProjectorBridge?.requestClose()); }
+    function timeLabel(seconds) { const n=Math.max(0,Math.floor(Number(seconds)||0)); return Math.floor(n/60)+':'+String(n%60).padStart(2,'0'); }
+
+    let lastYoutubeError=0;
+    function suppressYoutubeCaptions() {
+      if(!player)return;
+      try {player.setOption?.('captions','track',{});} catch {}
+      try {if(player.getOptions?.('captions')?.length)player.unloadModule?.('captions');} catch {}
+    }
+    function emitState() {
+      if (!player || typeof player.getPlayerState !== 'function') return;
+      try {
+        const current = Number(player.getCurrentTime?.() || 0), duration = Number(player.getDuration?.() || 0);
+        const range = document.getElementById('progressRange');
+        const currentLabel = document.getElementById('progressCurrent');
+        const durationLabel = document.getElementById('progressDuration');
+        if (currentLabel) currentLabel.textContent = timeLabel(current);
+        if (durationLabel) durationLabel.textContent = timeLabel(duration);
+        if (range && !progressDragging && duration > 0) range.value = String(Math.round(current / duration * 1000));
+        const state={videoId:player.getVideoData?.()?.video_id || VIDEO_ID,playerState:player.getPlayerState(),currentTime:Number(player.getCurrentTime?.()||0),duration:Number(player.getDuration?.()||0),muted:Boolean(player.isMuted?.()),volume:Number(player.getVolume?.()??100),errorCode:lastYoutubeError};
+        window.ytProjectorBridge?.reportState(state);
+        if(window.parent!==window)window.parent.postMessage({type:'yt-player-state',state},'*');
+      } catch {}
+    }
+
+    document.getElementById('progressRange')?.addEventListener('pointerdown', () => { progressDragging = true; });
+    document.getElementById('progressRange')?.addEventListener('pointerup', () => { progressDragging = false; });
+    document.getElementById('progressRange')?.addEventListener('change', event => {
+      progressDragging = false;
+      if (player && Number(player.getDuration?.() || 0) > 0) {
+        const seconds = Number(player.getDuration()) * (Number(event.target.value) / 1000);
+        player.seekTo(seconds, true);
+        emitState();
+      }
+    });
+
+    function onYouTubeIframeAPIReady() {
+      // Minimal official embed, retaining API for remote controls.
+      const playerVars = { autoplay: 1, rel: 0, enablejsapi: 1 };
+      if (PLAYER_ORIGIN) playerVars.origin = PLAYER_ORIGIN;
+      player = new YT.Player('ytPlayer', {
+        width: '100%',
+        height: '100%',
+        host: 'https://www.youtube.com',
+        videoId: VIDEO_ID,
+        playerVars,
+        events: {
+          onReady: (e) => {
+            try {
+              const iframe = e.target.getIframe?.();
+              if (iframe) { iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin'); iframe.setAttribute('allow', 'autoplay; fullscreen; encrypted-media'); iframe.setAttribute('allowfullscreen', ''); }
+              if(START_SECONDS>0)e.target.seekTo(START_SECONDS,true);
+              e.target.playVideo();
+              suppressYoutubeCaptions();
+            } catch {}
+            emitState();
+            if (syncTimer) clearInterval(syncTimer);
+            syncTimer = setInterval(emitState, 500);
+          },
+          onStateChange: (event) => {
+            if(event.data === 1 || event.data === 3) {lastYoutubeError=0;document.getElementById('ytErrorNotice').style.display='none';suppressYoutubeCaptions();}
+            emitState();
+            // Ao terminar o vídeo, encerra a projeção automaticamente.
+            // O renderer decide o encerramento ou avanço da fila.
+          },
+          onApiChange: () => suppressYoutubeCaptions(),
+          onError: (e) => {
+            lastYoutubeError=Number(e?.data)||0;
+            emitState();
+            console.error('[YouTube Player] Erro:', e?.data);
+            const messages = {
+              2: 'O YouTube informou que o identificador do vídeo é inválido.',
+              5: 'O vídeo não pôde ser reproduzido neste reprodutor HTML5.',
+              100: 'Este vídeo não está disponível.',
+              101: 'O YouTube recusou a reprodução incorporada neste ambiente.',
+              150: 'O YouTube recusou a reprodução incorporada neste ambiente.',
+              153: 'O YouTube não recebeu uma identificação de origem válida. Verifique a conexão e tente novamente.'
+            };
+            const notice = document.getElementById('ytErrorNotice');
+            if (notice) {
+              notice.textContent = (messages[e?.data] ? messages[e?.data] + ' (erro ' + e?.data + ').' : null) || ('Não foi possível reproduzir este vídeo (erro ' + e?.data + ').');
+              notice.style.display = 'flex';
+            }
+          }
+        }
+      });
+    }
+
+    window.applyYouTubeCommand = function(cmd) {
+      if (!player || !cmd) return;
+      try {
+        if (cmd.type === 'play') player.playVideo?.();
+        else if (cmd.type === 'pause') player.pauseVideo?.();
+        else if (cmd.type === 'seek' && typeof cmd.seconds === 'number') player.seekTo?.(cmd.seconds, true);
+        else if (cmd.type === 'mute') player.mute?.();
+        else if (cmd.type === 'unmute') player.unMute?.();
+        else if (cmd.type === 'volume' && typeof cmd.volume === 'number') player.setVolume?.(cmd.volume);
+        else if (cmd.type === 'load' && cmd.videoId) {lastYoutubeError=0;player.loadVideoById?.(cmd.videoId);setTimeout(suppressYoutubeCaptions,250);}
+        setTimeout(emitState, 80);
+      } catch {}
+    };
+
+    window.addEventListener('message',event=>{if(event.source===window.parent && event.data?.type==='yt-player-command')window.applyYouTubeCommand(event.data.command);});
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        window.ytProjectorBridge?.requestClose();
+      }
+    }, true);
+
+    const tag = document.createElement('script');
+    tag.src = 'https://www.youtube.com/iframe_api';
+    tag.onerror = () => {
+      const notice = document.getElementById('ytErrorNotice');
+      if (notice) {
+        notice.textContent = 'Não foi possível carregar o reprodutor do YouTube. Verifique sua conexão com a internet e tente novamente.';
+        notice.style.display = 'flex';
+      }
+    };
+    document.head.appendChild(tag);
+  </script>
+</body>
+</html>
